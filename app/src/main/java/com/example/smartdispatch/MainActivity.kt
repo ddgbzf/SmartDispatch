@@ -1646,32 +1646,21 @@ fun SkillScoreTab(viewModel: MainViewModel) {
                 val person = persons[personIndex]
                 val process = processNames[processIndex]
                 val key = person.id to process
-                val score = scoreMap[key] ?: 0
-                editValues[key] = if (score > 0) score.toString() else ""
-                // 不调用 clearFocus：避免触发全表 onFocusChanged → 60 人时 1000+ 格并发写 scoreMap 导致快照系统崩溃
                 showSearchDialog = false
                 searchMessage = ""
+                // 先高亮目标格（黄色背景），让用户能一眼看到
+                highlightedCell = key
                 coroutineScope.launch {
-                    // 先滚到目标行，等 LazyColumn 停稳后再滚水平列
+                    // 先滚到目标行
                     listState.animateScrollToItem(personIndex)
-                    // snapshot：等横向 ScrollState layout 完成再取 maxValue，避免 maxValue=0 导致 coerceIn 把位置压到 0
-                    androidx.compose.runtime.snapshotFlow { scrollState.maxValue }.collect { maxVal ->
-                        if (maxVal > 0) {
-                            val targetScrollX = (processIndex * cellWidthPx).toInt()
-                            scrollState.animateScrollTo(targetScrollX.coerceIn(0, maxVal))
-                            // 滚动到位后再高亮/选中，确保此时目标行已进入 LazyColumn 可见区
-                            highlightedCell = key
-                            // 只在目标格真的在 LazyColumn 可见范围内时才进入编辑态
-                            val layoutInfo = listState.layoutInfo
-                            val visibleRange = layoutInfo.visibleItemsInfo
-                                .map { it.index to it.key }
-                                .associate { it }
-                            if (visibleRange.containsKey(personIndex)) {
-                                editingCell = key
-                            }
-                            return@collect
-                        }
-                    }
+                    // first { it > 0 } 拿到第一个有效 maxValue 后自动取消 Flow，不会泄漏协程
+                    // （之前用 collect { ... return@collect } 不会停止 Flow，多次搜索后协程泄漏导致闪退）
+                    val maxVal = androidx.compose.runtime.snapshotFlow { scrollState.maxValue }
+                        .first { it > 0 }
+                    val targetScrollX = (processIndex * cellWidthPx).toInt()
+                    scrollState.animateScrollTo(targetScrollX.coerceIn(0, maxVal))
+                    // 只高亮不进入编辑态：用户没主动点格子，强制 editingCell 会导致焦点系统状态不一致
+                    // 用户看到黄色高亮格后，想编辑自己点一下即可
                 }
             }
         }
