@@ -90,7 +90,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val allProducts = repo.allProducts.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
     val allAssignments = repo.allAssignments.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
     val recentProducts = userPrefs.recentProducts.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
-    val allFixedCells = repo.allFixedCells.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private val _logs = MutableStateFlow(listOf<String>())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -118,6 +117,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             apply()
         }
+    }
+
+    init {
+        // 恢复上次排工结果：固定列按行留任依赖这份历史，
+        // 不恢复的话每次冷启动后的首次排工会丢失固定列人员，导致列内人员重新按评分排序
+        _dispatchResult.value = loadDispatchResult()
     }
     // 固定列人员缓存（上次排工中被分配到固定列产品的人员）
     private val _fixedPeople = MutableStateFlow<Set<String>>(emptySet())
@@ -288,15 +293,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 自动执行排工（当输入框变化时调用）
     fun autoDispatch() {
         viewModelScope.launch {
-            // 保留重复的型号名称，支持同一型号多实例（如两条产线）
-            val names = _inputNames.value.mapNotNull { name ->
-                if (name.isNotBlank()) {
-                    allProducts.first().find { it.name.equals(name.trim(), ignoreCase = true) }?.name
-                } else {
-                    null
-                }
+            // 保留 7 个输入槽位的原始索引：空槽位用空串占位，不再压缩。
+            // 否则中间留空时，后面产品的槽位号会前移，导致固定列认错产品。
+            val products = allProducts.first()
+            val names = _inputNames.value.map { name ->
+                if (name.isBlank()) ""
+                else products.find { it.name.equals(name.trim(), ignoreCase = true) }?.name ?: ""
             }
-            if (names.isNotEmpty()) {
+            if (names.any { it.isNotBlank() }) {
                 executeDispatchInternal(names)
             }
         }
@@ -397,26 +401,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // ===== 第一步：检测固定列，从上次排工结果中读取人员 =====
             val fixedSlotSet = _fixedInputSlots.value.toMutableSet()
             val lastResult = _dispatchResult.value
-            // 按输入框槽位读取上次产品名（新结果用 inputIndex，旧结果回退到列号）
             fun displayProductName(rawName: String): String = rawName.substringAfter(":")
-            val lastProductKeys = lastResult?.assignments
-                ?.groupBy { assignment -> if (assignment.inputIndex >= 0) assignment.inputIndex else (assignment.columnIndex - 1) / 2 }
-                ?.toSortedMap()
-                ?.map { (_, assignments) -> displayProductName(assignments.first().productName) }
-                ?: emptyList()
-            
+
+            // 上次结果按“当前输入槽位”归档。
+            // 旧版本排工前会把空槽位压掉，inputIndex 是压缩后的序号；
+            // 这里按当前非空槽位的顺序还原回真实槽位，保证固定列读到的历史人员属于正确的产品。
+            val currentSlots = selectedProductNames.indices.filter { selectedProductNames[it].isNotBlank() }
+            val lastAssignmentsBySlot: Map<Int, List<ProcessAssignment>> = run {
+                val result = lastResult ?: return@run emptyMap()
+                val groups = result.assignments
+                    .groupBy { if (it.inputIndex >= 0) it.inputIndex else (it.columnIndex - 1) / 2 }
+                    .toSortedMap()
+                    .values.toList()
+                if (groups.size == currentSlots.size) {
+                    currentSlots.withIndex().associate { (i, slot) -> slot to groups[i] }
+                } else {
+                    // 产品数量发生变化，历史槽位已不可靠，本次不沿用
+                    emptyMap()
+                }
+            }
+
             // 检测产品变更：产品变了就取消固定列
             if (lastResult != null && fixedSlotSet.isNotEmpty()) {
                 var cancelled = 0
                 for (slotIndex in fixedSlotSet.toList()) {
-                    if (slotIndex < lastProductKeys.size && slotIndex < selectedProductNames.size) {
-                        val lastProduct = lastProductKeys[slotIndex]
-                        val currentProduct = selectedProductNames[slotIndex]
-                        if (lastProduct != currentProduct) {
-                            // 产品变了，取消固定
-                            fixedSlotSet.remove(slotIndex)
-                            cancelled++
-                        }
+                    val lastAssignments = lastAssignmentsBySlot[slotIndex] ?: continue
+                    val lastProduct = displayProductName(lastAssignments.first().productName)
+                    val currentProduct = selectedProductNames.getOrNull(slotIndex) ?: ""
+                    if (lastProduct != currentProduct) {
+                        // 产品变了，取消固定
+                        fixedSlotSet.remove(slotIndex)
+                        cancelled++
                     }
                 }
                 if (cancelled > 0) {
@@ -426,21 +441,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addLog("固定列: $cancelled 个槽位产品变更，自动取消固定")
                 }
             }
-            
+
             // 从上次排工结果中读取固定列的人员
             val fixedColumnPersons = mutableMapOf<String, String>() // key=槽位索引_行号, value=人员名
             if (lastResult != null && fixedSlotSet.isNotEmpty()) {
                 for (slotIndex in fixedSlotSet) {
-                    if (slotIndex < lastProductKeys.size) {
-                        val productName = lastProductKeys[slotIndex]
-                        lastResult.assignments
-                            .filter { assignment ->
-                                assignment.assignedPerson != null &&
-                                    ((assignment.inputIndex == slotIndex) ||
-                                        (assignment.inputIndex < 0 && displayProductName(assignment.productName) == productName))
-                            }
-                            .forEach { fixedColumnPersons["${slotIndex}_${it.rowIndex}"] = it.assignedPerson!! }
-                    }
+                    lastAssignmentsBySlot[slotIndex].orEmpty()
+                        .filter { it.assignedPerson != null }
+                        .forEach { fixedColumnPersons["${slotIndex}_${it.rowIndex}"] = it.assignedPerson!! }
                 }
                 addLog("固定列人员: ${fixedColumnPersons.size}个已读取")
             }
@@ -458,16 +466,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 从固定列人员映射构建固定人员集合（用于从可分配池中排除）
             val fixedPeople = fixedColumnPersons.values.toSet()
 
-            // 固定列槽位索引 → 产品key的映射
-            val productKeys = selectedProductNames.mapIndexedNotNull { slotIndex, name ->
+            // 固定列槽位索引 → 产品key的映射（保留空位，索引与输入槽位一一对应）
+            val productKeys: List<String?> = selectedProductNames.mapIndexed { slotIndex, name ->
                 val key = inputProductKey(slotIndex, name)
                 if (productMap.containsKey(key)) key else null
             }
             val fixedProductKeys = mutableSetOf<String>()
             for (slotIndex in fixedSlotSet) {
-                if (slotIndex < productKeys.size) {
-                    fixedProductKeys.add(productKeys[slotIndex])
-                }
+                productKeys.getOrNull(slotIndex)?.let { fixedProductKeys.add(it) }
             }
             // 标记固定列产品的 isFixed
             for (key in fixedProductKeys) {
@@ -475,8 +481,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             addLog("固定列槽位: ${fixedSlotSet.joinToString(", ")}, 固定产品: ${fixedProductKeys.joinToString(", ")}")
 
-            // 读取固定单元格
-            val fixedCellList = allFixedCells.value
+            // 读取固定单元格（直接查数据库；原先的 StateFlow 从未被订阅，取到的永远是空列表）
+            val fixedCellList = repo.allFixedCells.first()
             val fixedCellMap = fixedCellList.associate { Pair(it.rowIndex, it.colIndex) to it.personName }
             if (fixedCellMap.isNotEmpty()) {
                 addLog("固定单元格: ${fixedCellMap.size}条")
@@ -496,8 +502,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             
             // 更新固定单元格（每次排工后更新为最新人员）
             for (slotIndex in fixedSlotSet) {
-                if (slotIndex < productKeys.size) {
-                    val productName = productKeys[slotIndex]
+                if (productKeys.getOrNull(slotIndex) != null) {
                     val colIndex = slotIndex * 2 + 1
                     val cells = result.assignments
                         .filter { it.inputIndex == slotIndex && !it.assignedPerson.isNullOrBlank() }

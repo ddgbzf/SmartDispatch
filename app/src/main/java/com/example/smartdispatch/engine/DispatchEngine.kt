@@ -114,7 +114,7 @@ class DispatchEngine {
         fixedPositionMap = fixedPositionAssignments
         fixedSlotSet = fixedSlots
         fixedCells = fixedCellMap
-        // 为数据库来源的数据自动构建 productColumnMap
+        // 为数据库来源的数据自动构建 productColumnMap（保持连续列，用于 Excel 导出）
         productColumnMap = products.keys.withIndex().associate { (index, name) -> name to (index * 2 + 1) }
         // skillScores 从数据库加载时需要通过 setSkillScores 设置
         return executeDispatch()
@@ -123,6 +123,13 @@ class DispatchEngine {
     fun setSkillScoresData(scores: Map<String, Map<String, Int>>) {
         skillScores = scores
     }
+
+    /**
+     * 产品 key 形如 "3:产品名" 时，冒号前的数字就是真实输入槽位；
+     * Excel 导入的产品名没有前缀，退回列表位置。
+     */
+    private fun slotOf(productKey: String, fallback: Int): Int =
+        productKey.substringBefore(':', "").toIntOrNull() ?: fallback
 
     fun executeDispatch(): DispatchResult {
         assignedPeople.clear()
@@ -134,6 +141,9 @@ class DispatchEngine {
 
         val assignments = mutableListOf<ProcessAssignment>()
         val productKeys = productInfo.keys.toList()
+        // 产品 key → 真实输入槽位；槽位 → 产品 key
+        val slotOfProduct = productKeys.withIndex().associate { (index, key) -> key to slotOf(key, index) }
+        val productBySlot = slotOfProduct.entries.associate { (key, slot) -> slot to key }
 
         // ===== 第一步：处理固定单元格 =====
         val fixedCellPeople = mutableSetOf<String>()
@@ -148,22 +158,24 @@ class DispatchEngine {
                 debugLogs.add("[固定单元格] $personName 请假中，跳过")
                 continue
             }
-            // 找到该列对应的产品
-            val productName = productKeys.find { productColumnMap[it] == colIndex }
+            // 找到该列对应的产品（FixedCell 的列号 = 输入槽位 * 2 + 1）
+            val cellSlot = (colIndex - 1) / 2
+            val productName = productBySlot[cellSlot]
             if (productName == null) {
                 debugLogs.add("[固定单元格] 列$colIndex 无对应产品，跳过")
                 continue
             }
             val product = productInfo[productName] ?: continue
+            val productCol = productColumnMap[productName] ?: continue
             // 计算工序名称
             val processIndex = rowIndex - 3
             if (processIndex < 0 || processIndex >= product.processes.size) continue
             val processName = product.processes[processIndex]
             
             // 分配
-            val slotIndex = productKeys.indexOf(productName)
+            val slotIndex = cellSlot
             val displayName = product.name.substringAfter(":")
-            assignments.add(ProcessAssignment(displayName, processName, personName, rowIndex, colIndex + 1, slotIndex))
+            assignments.add(ProcessAssignment(displayName, processName, personName, rowIndex, productCol + 1, slotIndex))
             assignedPeople.add(personName)
             fixedCellPeople.add(personName)
             debugLogs.add("[固定单元格] $personName → 行$rowIndex 列$colIndex ($productName / $processName)")
@@ -172,8 +184,7 @@ class DispatchEngine {
         // ===== 第二步：收集固定列在岗人员 =====
         val fixedOnDutyPeople = mutableSetOf<String>()
         for (slotIndex in fixedSlotSet) {
-            if (slotIndex >= productKeys.size) continue
-            val productName = productKeys[slotIndex]
+            val productName = productBySlot[slotIndex] ?: continue
             val product = productInfo[productName] ?: continue
             for ((offset, processName) in product.processes.withIndex()) {
                 val rowIndex = 3 + offset
@@ -190,7 +201,7 @@ class DispatchEngine {
         val processQueue = mutableListOf<ProcessQueueItem>()
         for ((productName, product) in productInfo) {
             val productCol = productColumnMap[productName] ?: continue
-            val slotIndex = productKeys.indexOf(productName)
+            val slotIndex = slotOfProduct[productName] ?: continue
             val displayName = product.name.substringAfter(":")
             for ((offset, processName) in product.processes.withIndex()) {
                 val rowIndex = 3 + offset
