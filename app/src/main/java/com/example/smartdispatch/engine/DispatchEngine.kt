@@ -4,7 +4,6 @@ import android.util.Log
 import com.example.smartdispatch.model.*
 import org.apache.poi.ss.usermodel.*
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
-import org.apache.poi.xssf.usermodel.XSSFColor
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -35,7 +34,6 @@ class DispatchEngine {
     private var processPriority: Map<String, Int> = emptyMap()
     private var productInfo: Map<String, Product> = emptyMap()
     private var leaveList: List<String> = emptyList()
-    private var fixedPositions: Map<Pair<Int, Int>, String> = emptyMap()
     private var assignedPeople: MutableSet<String> = mutableSetOf()
     private var productColumnMap: Map<String, Int> = emptyMap()
     private var parsedProcessNames: List<String> = emptyList()
@@ -86,8 +84,6 @@ class DispatchEngine {
     /**
      * 使用数据库传入的数据执行排工
      */
-    private var fixedPeopleSet: Set<String> = emptySet()
-    private val fixedAssignedPeople = mutableSetOf<String>()
     // 固定列位置→人员映射：key="槽位索引_行号", value=人员名
     private var fixedPositionMap: Map<String, String> = emptyMap()
     // 固定列输入槽位索引集合
@@ -100,7 +96,6 @@ class DispatchEngine {
         leaveNames: List<String>,
         products: Map<String, Product>,
         processNames: List<String>,
-        fixedPeople: Set<String> = emptySet(),
         fixedPositionAssignments: Map<String, String> = emptyMap(),
         fixedSlots: Set<Int> = emptySet(),
         fixedCellMap: Map<Pair<Int, Int>, String> = emptyMap()
@@ -110,7 +105,6 @@ class DispatchEngine {
         productInfo = products
         parsedProcessNames = processNames
         processPriority = processNames.withIndex().associate { it.value to it.index }
-        fixedPeopleSet = fixedPeople
         fixedPositionMap = fixedPositionAssignments
         fixedSlotSet = fixedSlots
         fixedCells = fixedCellMap
@@ -133,7 +127,6 @@ class DispatchEngine {
 
     fun executeDispatch(): DispatchResult {
         assignedPeople.clear()
-        fixedAssignedPeople.clear()
         debugLogs.clear()
         debugLogs.add("=== 排工开始 ===")
         debugLogs.add("固定列位置缓存: ${fixedPositionMap.size}条")
@@ -147,6 +140,7 @@ class DispatchEngine {
 
         // ===== 第一步：处理固定单元格 =====
         val fixedCellPeople = mutableSetOf<String>()
+        val fixedCellPositions = mutableSetOf<Pair<Int, Int>>()  // 槽位 + 行号，防止留任分支重复分配
         for ((position, personName) in fixedCells) {
             val (rowIndex, colIndex) = position
             // 检查人员是否在岗
@@ -160,12 +154,20 @@ class DispatchEngine {
             }
             // 找到该列对应的产品（FixedCell 的列号 = 输入槽位 * 2 + 1）
             val cellSlot = (colIndex - 1) / 2
+            if (cellSlot !in fixedSlotSet) {
+                debugLogs.add("[固定单元格] 槽$cellSlot 已取消固定，跳过")
+                continue
+            }
             val productName = productBySlot[cellSlot]
             if (productName == null) {
                 debugLogs.add("[固定单元格] 列$colIndex 无对应产品，跳过")
                 continue
             }
             val product = productInfo[productName] ?: continue
+            if (!product.isFixed) {
+                debugLogs.add("[固定单元格] 槽$cellSlot 当前产品不是固定列，跳过")
+                continue
+            }
             val productCol = productColumnMap[productName] ?: continue
             // 计算工序名称
             val processIndex = rowIndex - 3
@@ -178,6 +180,7 @@ class DispatchEngine {
             assignments.add(ProcessAssignment(displayName, processName, personName, rowIndex, productCol + 1, slotIndex))
             assignedPeople.add(personName)
             fixedCellPeople.add(personName)
+            fixedCellPositions.add(cellSlot to rowIndex)
             debugLogs.add("[固定单元格] $personName → 行$rowIndex 列$colIndex ($productName / $processName)")
         }
 
@@ -205,6 +208,10 @@ class DispatchEngine {
             val displayName = product.name.substringAfter(":")
             for ((offset, processName) in product.processes.withIndex()) {
                 val rowIndex = 3 + offset
+                if (fixedCellPositions.contains(slotIndex to rowIndex)) {
+                    // 固定单元格已处理该岗位，不再留任或入队
+                    continue
+                }
                 if (product.isFixed) {
                     val positionKey = "${slotIndex}_${rowIndex}"
                     val historyPerson = fixedPositionMap[positionKey]
@@ -212,7 +219,6 @@ class DispatchEngine {
                         // 原地保持
                         assignments.add(ProcessAssignment(displayName, processName, historyPerson, rowIndex, productCol + 1, slotIndex))
                         assignedPeople.add(historyPerson)
-                        fixedAssignedPeople.add(historyPerson)
                         debugLogs.add("[固定列留任] 槽${slotIndex} ${rowIndex}行 → $historyPerson")
                     } else {
                         if (historyPerson != null && historyPerson in leaveList) {
@@ -422,28 +428,14 @@ class DispatchEngine {
         leaveList = leaves
 
         val colMap = mutableMapOf<String, Int>()
-        val fixed = mutableMapOf<Pair<Int, Int>, String>()
 
         val headerRow = sheet.getRow(0)
         for (col in 1 until headerRow.lastCellNum step 2) {
             val productName = headerRow.getCell(col)?.stringCellValue ?: continue
             colMap[productName] = col
-
-            val cell = headerRow.getCell(col)
-            if (isFixedColumn(cell)) {
-                for (row in 2 until DispatchConfig.MAX_PEOPLE + 2) {
-                    val dataRow = sheet.getRow(row) ?: continue
-                    val personName = cleanName(dataRow.getCell(col + 1)?.stringCellValue)
-                    if (personName != null && personName !in leaveList) {
-                        fixed[Pair(col + 1, row + 1)] = personName
-                        assignedPeople.add(personName)
-                    }
-                }
-            }
         }
 
         productColumnMap = colMap
-        fixedPositions = fixed
     }
 
     /**
@@ -476,12 +468,6 @@ class DispatchEngine {
             val row = sheet.getRow(2 + index) ?: sheet.createRow(2 + index)
             row.createCell(statusCol).setCellValue(person)
         }
-    }
-
-    private fun isFixedColumn(cell: Cell?): Boolean {
-        if (cell == null) return false
-        val fill = cell.cellStyle.fillForegroundColorColor
-        return fill is XSSFColor && fill.argbHex?.uppercase() == DispatchConfig.FIXED_COLUMN_COLOR
     }
 
     private fun cleanName(name: String?): String? {

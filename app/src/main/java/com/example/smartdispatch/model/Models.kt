@@ -66,5 +66,4 @@ data class FixedPosition(
  */
 object DispatchConfig {
     const val MAX_PEOPLE = 100
-    const val FIXED_COLUMN_COLOR = "FFFFFF00" // 黄色
 }

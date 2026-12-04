@@ -28,6 +28,7 @@ class UserPreferences(private val context: Context) {
 
     // 添加产品到最近使用列表
     suspend fun addRecentProduct(productName: String) {
+        if (productName.isBlank()) return
         context.dataStore.edit { preferences ->
             val current = (preferences[RECENT_PRODUCTS_KEY] ?: "")
                 .split(SEPARATOR)

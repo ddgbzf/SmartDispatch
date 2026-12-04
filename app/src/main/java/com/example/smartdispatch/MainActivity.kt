@@ -124,8 +124,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 不恢复的话每次冷启动后的首次排工会丢失固定列人员，导致列内人员重新按评分排序
         _dispatchResult.value = loadDispatchResult()
     }
-    // 固定列人员缓存（上次排工中被分配到固定列产品的人员）
-    private val _fixedPeople = MutableStateFlow<Set<String>>(emptySet())
     // 固定列输入槽位索引集合（哪些输入框被标记为固定列）
     private val _fixedInputSlots = MutableStateFlow(loadFixedInputSlots())
     val fixedInputSlots: StateFlow<Set<Int>> = _fixedInputSlots.asStateFlow()
@@ -290,9 +288,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.insertPersonBefore(beforePerson, name, employeeId)
     }
     
+    private var autoDispatchJob: kotlinx.coroutines.Job? = null
+
     // 自动执行排工（当输入框变化时调用）
     fun autoDispatch() {
-        viewModelScope.launch {
+        if (autoDispatchJob?.isActive == true) {
+            addLog("排工进行中，已忽略重复请求")
+            return
+        }
+        autoDispatchJob = viewModelScope.launch {
             // 保留 7 个输入槽位的原始索引：空槽位用空串占位，不再压缩。
             // 否则中间留空时，后面产品的槽位号会前移，导致固定列认错产品。
             val products = allProducts.first()
@@ -403,21 +407,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val lastResult = _dispatchResult.value
             fun displayProductName(rawName: String): String = rawName.substringAfter(":")
 
-            // 上次结果按“当前输入槽位”归档。
-            // 旧版本排工前会把空槽位压掉，inputIndex 是压缩后的序号；
-            // 这里按当前非空槽位的顺序还原回真实槽位，保证固定列读到的历史人员属于正确的产品。
+            // 新结果的 inputIndex 就是真实槽位，直接按键归档；新增/删除其他产品不影响未变槽位。
+            // 只有没有 inputIndex 的旧结果（-1）才按列号分组，再依当前非空槽顺序兼容还原。
             val currentSlots = selectedProductNames.indices.filter { selectedProductNames[it].isNotBlank() }
             val lastAssignmentsBySlot: Map<Int, List<ProcessAssignment>> = run {
                 val result = lastResult ?: return@run emptyMap()
-                val groups = result.assignments
-                    .groupBy { if (it.inputIndex >= 0) it.inputIndex else (it.columnIndex - 1) / 2 }
-                    .toSortedMap()
-                    .values.toList()
-                if (groups.size == currentSlots.size) {
-                    currentSlots.withIndex().associate { (i, slot) -> slot to groups[i] }
+                if (result.assignments.all { it.inputIndex >= 0 }) {
+                    result.assignments.groupBy { it.inputIndex }
                 } else {
-                    // 产品数量发生变化，历史槽位已不可靠，本次不沿用
-                    emptyMap()
+                    val groups = result.assignments
+                        .groupBy { (it.columnIndex - 1) / 2 }
+                        .toSortedMap()
+                        .values.toList()
+                    if (groups.size == currentSlots.size) {
+                        currentSlots.withIndex().associate { (i, slot) -> slot to groups[i] }
+                    } else {
+                        emptyMap()
+                    }
                 }
             }
 
@@ -429,8 +435,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val lastProduct = displayProductName(lastAssignments.first().productName)
                     val currentProduct = selectedProductNames.getOrNull(slotIndex) ?: ""
                     if (lastProduct != currentProduct) {
-                        // 产品变了，取消固定
+                        // 产品变了，取消固定并清除旧人员快照，避免旧人员进入新产品
                         fixedSlotSet.remove(slotIndex)
+                        repo.deleteFixedCellsByColumn(slotIndex * 2 + 1)
                         cancelled++
                     }
                 }
@@ -463,8 +470,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             addLog("评分人数: ${scoreMap.size}, 工序优先级数: ${processNames.size}")
 
             engine.setSkillScoresData(scoreMap)
-            // 从固定列人员映射构建固定人员集合（用于从可分配池中排除）
-            val fixedPeople = fixedColumnPersons.values.toSet()
 
             // 固定列槽位索引 → 产品key的映射（保留空位，索引与输入槽位一一对应）
             val productKeys: List<String?> = selectedProductNames.mapIndexed { slotIndex, name ->
@@ -481,24 +486,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             addLog("固定列槽位: ${fixedSlotSet.joinToString(", ")}, 固定产品: ${fixedProductKeys.joinToString(", ")}")
 
-            // 读取固定单元格（直接查数据库；原先的 StateFlow 从未被订阅，取到的永远是空列表）
+            // 只读取仍为固定状态的槽位，避免已取消或无效槽位的旧快照参与排工
             val fixedCellList = repo.allFixedCells.first()
-            val fixedCellMap = fixedCellList.associate { Pair(it.rowIndex, it.colIndex) to it.personName }
+            val fixedCellMap = fixedCellList
+                .filter { ((it.colIndex - 1) / 2) in fixedSlotSet }
+                .associate { Pair(it.rowIndex, it.colIndex) to it.personName }
             if (fixedCellMap.isNotEmpty()) {
                 addLog("固定单元格: ${fixedCellMap.size}条")
             }
 
             val result = withContext(Dispatchers.IO) {
-                engine.runWithData(peopleNames, leaveNames, productMap, processNames, fixedPeople, fixedColumnPersons, fixedSlotSet, fixedCellMap)
+                engine.runWithData(
+                    people = peopleNames,
+                    leaveNames = leaveNames,
+                    products = productMap,
+                    processNames = processNames,
+                    fixedPositionAssignments = fixedColumnPersons,
+                    fixedSlots = fixedSlotSet,
+                    fixedCellMap = fixedCellMap
+                )
             }
             _dispatchResult.value = result
             saveDispatchResult(result)
-            // 更新固定列人员集合（用于显示）
+            // 统计本次固定列人数，用于完成日志
             val newFixedPeople = result.assignments
                 .filter { assignment -> productKeys.getOrNull(assignment.inputIndex)?.let { productMap[it]?.isFixed == true } == true }
                 .mapNotNull { it.assignedPerson }
                 .toSet()
-            _fixedPeople.value = newFixedPeople
             
             // 更新固定单元格（每次排工后更新为最新人员）
             for (slotIndex in fixedSlotSet) {
@@ -2272,14 +2286,12 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
         processMap = map
     }
 
-    // 启动时自动排工两次（仅在App启动时执行一次，切换Tab不执行）
+    // 启动时自动排工一次（仅在App启动时执行，切换Tab不执行）
     LaunchedEffect(Unit) {
         if (!viewModel.hasAutoDispatchedOnLaunch) {
             viewModel.hasAutoDispatchedOnLaunch = true
             kotlinx.coroutines.delay(800)
             if (products.isNotEmpty() && inputNames.any { it.isNotBlank() }) {
-                viewModel.autoDispatch()
-                kotlinx.coroutines.delay(500)
                 viewModel.autoDispatch()
             }
         }
