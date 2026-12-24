@@ -1636,6 +1636,8 @@ fun SkillScoreTab(viewModel: MainViewModel) {
     var searchPersonText by remember { mutableStateOf("") }
     var searchProcessText by remember { mutableStateOf("") }
     var searchMessage by remember { mutableStateOf("") }
+    // 最近一次定位任务：连续快速搜索时先取消上一次，避免多个滚动动画互相抢占
+    var locateJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     fun saveScore(personId: Int, process: String, value: String) {
         val key = personId to process
@@ -1649,6 +1651,10 @@ fun SkillScoreTab(viewModel: MainViewModel) {
     fun locateScoreCell() {
         val personQuery = searchPersonText.trim()
         val processQuery = searchProcessText.trim()
+        if (personQuery.isBlank() || processQuery.isBlank()) {
+            searchMessage = "请输入员工姓名/工号和工序名称"
+            return
+        }
         val personIndex = persons.indexOfFirst { person ->
             person.name.contains(personQuery, ignoreCase = true) ||
                 person.employeeId.contains(personQuery, ignoreCase = true)
@@ -1658,28 +1664,46 @@ fun SkillScoreTab(viewModel: MainViewModel) {
         }
 
         when {
-            personQuery.isBlank() || processQuery.isBlank() -> searchMessage = "请输入员工姓名/工号和工序名称"
             personIndex < 0 -> searchMessage = "未找到员工：$personQuery"
             processIndex < 0 -> searchMessage = "未找到工序：$processQuery"
             else -> {
                 val person = persons[personIndex]
                 val process = processNames[processIndex]
-                val key = person.id to process
                 showSearchDialog = false
                 searchMessage = ""
                 // 先高亮目标格（黄色背景），让用户能一眼看到
-                highlightedCell = key
-                coroutineScope.launch {
-                    // 先滚到目标行
-                    listState.animateScrollToItem(personIndex)
-                    // first { it > 0 } 拿到第一个有效 maxValue 后自动取消 Flow，不会泄漏协程
-                    // （之前用 collect { ... return@collect } 不会停止 Flow，多次搜索后协程泄漏导致闪退）
-                    val maxVal = androidx.compose.runtime.snapshotFlow { scrollState.maxValue }
-                        .first { it > 0 }
-                    val targetScrollX = (processIndex * cellWidthPx).toInt()
-                    scrollState.animateScrollTo(targetScrollX.coerceIn(0, maxVal))
-                    // 只高亮不进入编辑态：用户没主动点格子，强制 editingCell 会导致焦点系统状态不一致
-                    // 用户看到黄色高亮格后，想编辑自己点一下即可
+                highlightedCell = person.id to process
+                locateJob?.cancel()
+                locateJob = coroutineScope.launch {
+                    // 对话框打开期间数据可能已刷新，滚动前按 id 重新定位并校验范围，避免索引越界
+                    val rowIndex = persons.indexOfFirst { it.id == person.id }
+                    if (rowIndex in persons.indices) {
+                        try {
+                            listState.animateScrollToItem(rowIndex)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 列表正在刷新时滚动可能失败，忽略即可，不影响后续操作
+                        }
+                    }
+                    val columnIndex = displayProcessNames.indexOf(process)
+                    if (columnIndex >= 0) {
+                        // 横向内容尚未完成布局时（maxValue 仍为 0）最多等 300ms，
+                        // 超过就跳过等待直接滚动，避免像之前那样无限挂起
+                        if (scrollState.maxValue == 0) {
+                            kotlinx.coroutines.withTimeoutOrNull(300) {
+                                snapshotFlow { scrollState.maxValue }.first { it > 0 }
+                            }
+                        }
+                        // ScrollState 内部会自行裁剪到 0..maxValue，无需再手动 coerceIn
+                        try {
+                            scrollState.animateScrollTo((columnIndex * cellWidthPx).toInt())
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 忽略滚动异常，仅失去定位效果
+                        }
+                    }
                 }
             }
         }
@@ -2128,15 +2152,28 @@ fun ProcessFlowTab(viewModel: MainViewModel) {
     // 搜索定位函数
     fun locateProduct() {
         val query = searchProductText.trim()
+        if (query.isBlank()) {
+            searchMessage = "请输入产品名称"
+            return
+        }
         val index = products.indexOfFirst { it.name.contains(query, ignoreCase = true) }
         when {
-            query.isBlank() -> searchMessage = "请输入产品名称"
             index < 0 -> searchMessage = "未找到产品：$query"
             else -> {
                 searchMessage = ""
                 showSearchDialog = false
                 coroutineScope.launch {
-                    listState.animateScrollToItem(index)
+                    // 滚动前按名称重新定位并校验范围，避免列表刷新后索引越界
+                    val targetIndex = products.indexOfFirst { it.name.contains(query, ignoreCase = true) }
+                    if (targetIndex in products.indices) {
+                        try {
+                            listState.animateScrollToItem(targetIndex)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // 列表正在刷新时滚动可能失败，忽略即可
+                        }
+                    }
                 }
             }
         }
