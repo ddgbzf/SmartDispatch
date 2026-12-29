@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1523,7 +1524,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
 }
 
 // ========== Tab 2: 工序评分（固定左上角姓名单元格，行高28dp） ==========
-@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun SkillScoreTab(viewModel: MainViewModel) {
     val persons by viewModel.allPersons.collectAsState()
@@ -1792,9 +1793,16 @@ fun SkillScoreTab(viewModel: MainViewModel) {
                                         // 全表上千个 BasicTextField 会让进程内存涨到 800MB 以上，
                                         // 主线程卡在 GC 等待上超过 5 秒就会 ANR（系统表现为闪退）。
                                         val focusRequester = remember(cellKey) { FocusRequester() }
+                                        var hasFocus by remember(cellKey) { mutableStateOf(false) }
+                                        val keyboardController = LocalSoftwareKeyboardController.current
                                         LaunchedEffect(cellKey) {
                                             withFrameNanos { }
-                                            focusRequester.requestFocus()
+                                            try {
+                                                focusRequester.requestFocus()
+                                            } catch (e: Exception) {
+                                                // 极端情况下焦点未就绪，用户点一下输入框即可，不影响使用
+                                            }
+                                            keyboardController?.show()
                                         }
                                         BasicTextField(
                                             value = editValues[cellKey] ?: "",
@@ -1807,9 +1815,14 @@ fun SkillScoreTab(viewModel: MainViewModel) {
                                                 .fillMaxSize()
                                                 .focusRequester(focusRequester)
                                                 .onFocusChanged { focusState ->
-                                                    if (!focusState.isFocused && editingCell == cellKey) {
+                                                    if (focusState.isFocused) {
+                                                        hasFocus = true
+                                                    } else if (hasFocus && editingCell == cellKey) {
+                                                        // 输入框刚挂载时会先回调一次“未聚焦”，
+                                                        // 必须等真正获得过焦点再失焦才提交，否则会立刻退出编辑无法输入
                                                         saveScore(cellKey.first, cellKey.second, editValues[cellKey].orEmpty())
                                                         editingCell = null
+                                                        hasFocus = false
                                                     }
                                                 },
                                             textStyle = androidx.compose.ui.text.TextStyle(
