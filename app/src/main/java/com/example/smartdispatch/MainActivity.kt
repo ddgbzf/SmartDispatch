@@ -1764,51 +1764,78 @@ fun SkillScoreTab(viewModel: MainViewModel) {
                                     else -> Color(0xFFFAFAFA)
                                 }
                                 val borderColor = if (isEditing || isHighlighted) Color(0xFF1976D2) else Color(0xFFE0E0E0)
-                                val focusRequester = remember(cellKey) { FocusRequester() }
-                                
+
                                 Box(
                                     modifier = Modifier
                                         .width(cellWidth)
                                         .height(24.dp)
                                         .background(bgColor)
-                                        .border(if (isEditing || isHighlighted) 1.dp else 0.5.dp, borderColor),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    BasicTextField(
-                                        value = if (isEditing) (editValues[cellKey] ?: "") else (if (score > 0) score.toString() else ""),
-                                        onValueChange = {
-                                            if (it.all { c -> c.isDigit() } && it.length <= 3) {
-                                                editValues[cellKey] = it
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .focusRequester(focusRequester)
-                                            .onFocusChanged { focusState ->
-                                                if (focusState.isFocused) {
+                                        .border(if (isEditing || isHighlighted) 1.dp else 0.5.dp, borderColor)
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (!isEditing) {
+                                                    // 切换格子前先保存正在编辑的分数，避免丢分
+                                                    val prev = editingCell
+                                                    if (prev != null && prev != cellKey) {
+                                                        saveScore(prev.first, prev.second, editValues[prev].orEmpty())
+                                                    }
                                                     editValues[cellKey] = if (score > 0) score.toString() else ""
                                                     editingCell = cellKey
                                                     highlightedCell = cellKey
-                                                } else if (editingCell == cellKey) {
-                                                    saveScore(person.id, process, editValues[cellKey].orEmpty())
-                                                    editingCell = null
+                                                }
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isEditing) {
+                                        // 只在正在编辑的这一格创建输入框。
+                                        // 全表上千个 BasicTextField 会让进程内存涨到 800MB 以上，
+                                        // 主线程卡在 GC 等待上超过 5 秒就会 ANR（系统表现为闪退）。
+                                        val focusRequester = remember(cellKey) { FocusRequester() }
+                                        LaunchedEffect(cellKey) {
+                                            withFrameNanos { }
+                                            focusRequester.requestFocus()
+                                        }
+                                        BasicTextField(
+                                            value = editValues[cellKey] ?: "",
+                                            onValueChange = {
+                                                if (it.all { c -> c.isDigit() } && it.length <= 3) {
+                                                    editValues[cellKey] = it
                                                 }
                                             },
-                                        textStyle = androidx.compose.ui.text.TextStyle(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .focusRequester(focusRequester)
+                                                .onFocusChanged { focusState ->
+                                                    if (!focusState.isFocused && editingCell == cellKey) {
+                                                        saveScore(cellKey.first, cellKey.second, editValues[cellKey].orEmpty())
+                                                        editingCell = null
+                                                    }
+                                                },
+                                            textStyle = androidx.compose.ui.text.TextStyle(
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color(0xFF1565C0),
+                                                textAlign = TextAlign.Center
+                                            ),
+                                            singleLine = true,
+                                            cursorBrush = androidx.compose.ui.graphics.SolidColor(Color(0xFF1565C0)),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                                            keyboardActions = KeyboardActions(onDone = {
+                                                saveScore(cellKey.first, cellKey.second, editValues[cellKey].orEmpty())
+                                                editingCell = null
+                                                focusManager.clearFocus()
+                                            })
+                                        )
+                                    } else {
+                                        Text(
+                                            text = if (score > 0) score.toString() else "",
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.Medium,
-                                            color = if (isEditing) Color(0xFF1565C0) else if (score >= 7) Color(0xFF2E7D32) else if (score > 0) Color(0xFFF57F17) else Color(0xFFBDBDBD),
+                                            color = if (score >= 7) Color(0xFF2E7D32) else if (score > 0) Color(0xFFF57F17) else Color(0xFFBDBDBD),
                                             textAlign = TextAlign.Center
-                                        ),
-                                        singleLine = true,
-                                        cursorBrush = androidx.compose.ui.graphics.SolidColor(Color(0xFF1565C0)),
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                                        keyboardActions = KeyboardActions(onDone = {
-                                            saveScore(person.id, process, editValues[cellKey].orEmpty())
-                                            editingCell = null
-                                            focusManager.clearFocus(force = true)
-                                        })
-                                    )
+                                        )
+                                    }
                                 }
                             }
                         }
