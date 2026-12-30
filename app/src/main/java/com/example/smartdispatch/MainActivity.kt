@@ -14,6 +14,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.ui.platform.LocalDensity
@@ -231,21 +234,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setFocusedInput(index: Int) { _focusedInputIndex.value = index }
     fun clearFocus() { _focusedInputIndex.value = -1 }
     
+    // 型号名归一化：忽略所有空格并转小写，避免名称里带空格导致匹配不上
+    private fun normalizeModelName(value: String): String =
+        value.replace(Regex("\\s+"), "").lowercase()
+
     // 匹配的型号名称列表（用于自动完成，精确匹配优先，然后按匹配位置排序）
     val matchedProducts: StateFlow<List<String>> = combine(_inputNames, _focusedInputIndex, allProducts, recentProducts) { names, focusIndex, products, recent ->
         if (focusIndex < 0 || focusIndex >= names.size) emptyList()
         else {
-            val text = names[focusIndex].trim()
+            val text = normalizeModelName(names[focusIndex])
             if (text.isEmpty()) {
                 // 输入为空时显示最近使用的产品（最多10个）
                 recent.take(10)
             } else {
-                val matched = products.filter { it.name.contains(text, ignoreCase = true) }.map { it.name }
+                val matched = products.filter { normalizeModelName(it.name).contains(text) }.map { it.name }
                 // 排序：精确匹配最前 → 以输入开头 → 包含输入 → 最近使用
                 matched.sortedWith(compareBy<String> { productName ->
+                    val normalized = normalizeModelName(productName)
                     when {
-                        productName.equals(text, ignoreCase = true) -> 0  // 精确匹配
-                        productName.startsWith(text, ignoreCase = true) -> 1  // 以输入开头
+                        normalized == text -> 0  // 精确匹配
+                        normalized.startsWith(text) -> 1  // 以输入开头
                         else -> 2  // 包含输入
                     }
                 }.thenBy { productName ->
@@ -2478,11 +2486,24 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                             val focusManager = LocalFocusManager.current
                             BasicTextField(
                                 value = name,
-                                onValueChange = { viewModel.updateInputName(index, it) },
-                                modifier = Modifier.fillMaxSize().onFocusChanged { focusState ->
-                                    if (focusState.isFocused) viewModel.setFocusedInput(index)
-                                    else if (focusedIndex == index) viewModel.clearFocus()
+                                onValueChange = {
+                                    viewModel.updateInputName(index, it)
+                                    // 编辑内容时重新打开候选窗（选过候选后窗口会被关闭）
+                                    viewModel.setFocusedInput(index)
                                 },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    // 点击已获得焦点的输入框时也要重新打开候选窗（此时不会触发 onFocusChanged）
+                                    .pointerInput(index) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                            viewModel.setFocusedInput(index)
+                                        }
+                                    }
+                                    .onFocusChanged { focusState ->
+                                        if (focusState.isFocused) viewModel.setFocusedInput(index)
+                                        else if (focusedIndex == index) viewModel.clearFocus()
+                                    },
                                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
                                 singleLine = false,
                                 maxLines = 2,
@@ -2501,23 +2522,46 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                         }
                     }
                 }
-                // 自动完成下拉列表（垂直展开）
-                if (focusedIndex >= 0 && matchedProducts.isNotEmpty()) {
-                    LazyColumn(modifier = Modifier.fillMaxWidth().height(120.dp).background(Color(0xFFF5F5F5)).padding(4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        items(matchedProducts) { productName ->
-                            Text(
-                                text = productName,
-                                fontSize = fontSize,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(Color.White, RoundedCornerShape(4.dp))
-                                    .clickable {
-                                        viewModel.selectProduct(focusedIndex, productName)
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                color = Color(0xFF1565C0),
-                                maxLines = 1
-                            )
+                // 自动完成候选窗：只要输入框保持焦点就常驻显示，
+                // 编辑过程中即使暂时没有匹配也不会突然消失（以前会直接隐藏，像“窗口丢了”）
+                if (focusedIndex >= 0 && focusedIndex < inputNames.size) {
+                    val query = inputNames.getOrNull(focusedIndex).orEmpty().trim()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFFF0F4FF))
+                            .padding(horizontal = 4.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                query.isEmpty() -> "最近使用的型号（点击填入）"
+                                matchedProducts.isEmpty() -> "无匹配型号，可直接输入完整名称"
+                                else -> "匹配型号 ${matchedProducts.size} 个"
+                            },
+                            fontSize = 11.sp,
+                            color = if (query.isNotEmpty() && matchedProducts.isEmpty()) Color(0xFFC62828) else Color(0xFF666666)
+                        )
+                        if (matchedProducts.isNotEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().height(120.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                items(matchedProducts) { productName ->
+                                    Text(
+                                        text = productName,
+                                        fontSize = fontSize,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Color.White, RoundedCornerShape(4.dp))
+                                            .clickable {
+                                                viewModel.selectProduct(focusedIndex, productName)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        color = Color(0xFF1565C0),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
