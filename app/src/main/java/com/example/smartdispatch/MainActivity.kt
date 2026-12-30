@@ -280,12 +280,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addLog(msg: String) { _logs.update { it + msg } }
     fun clearLogs() { _logs.update { emptyList() } }
     fun addPerson(name: String, employeeId: String = "") = viewModelScope.launch { repo.addPerson(name, employeeId) }
-    fun toggleLeave(person: Person) = viewModelScope.launch { 
-        repo.updatePerson(person.copy(onLeave = !person.onLeave))
+    // 请假名单展示顺序：按录入请假的先后保存，避免随人员名单顺序自动重排
+    private val _leaveOrder = MutableStateFlow(loadLeaveOrder())
+    val leaveOrder: StateFlow<List<Int>> = _leaveOrder.asStateFlow()
+
+    private fun loadLeaveOrder(): List<Int> =
+        prefs.getString("leave_order", "").orEmpty()
+            .split(",").mapNotNull { it.trim().toIntOrNull() }
+
+    private fun saveLeaveOrder(ids: List<Int>) {
+        prefs.edit().putString("leave_order", ids.joinToString(",")).apply()
     }
-    fun toggleLeaveAndDispatch(person: Person) = viewModelScope.launch { 
-        repo.updatePerson(person.copy(onLeave = !person.onLeave))
+
+    private fun updateLeaveOrder(personId: Int, onLeave: Boolean, atIndex: Int = -1) {
+        val ids = _leaveOrder.value.toMutableList()
+        ids.remove(personId)
+        if (onLeave) {
+            if (atIndex in 0..ids.size) ids.add(atIndex, personId) else ids.add(personId)
+        }
+        _leaveOrder.value = ids
+        saveLeaveOrder(ids)
+    }
+
+    fun toggleLeave(person: Person) = viewModelScope.launch {
+        val onLeave = !person.onLeave
+        repo.updatePerson(person.copy(onLeave = onLeave))
+        updateLeaveOrder(person.id, onLeave)
+    }
+    fun toggleLeaveAndDispatch(person: Person) = viewModelScope.launch {
+        val onLeave = !person.onLeave
+        repo.updatePerson(person.copy(onLeave = onLeave))
+        updateLeaveOrder(person.id, onLeave)
         autoDispatch()
+    }
+
+    // 指定位置标记请假（表格里在哪个格子输入就排在哪个位置）
+    fun markLeave(person: Person, atIndex: Int = -1) = viewModelScope.launch {
+        if (!person.onLeave) repo.updatePerson(person.copy(onLeave = true))
+        updateLeaveOrder(person.id, true, atIndex)
+    }
+
+    fun unmarkLeave(person: Person) = viewModelScope.launch {
+        if (person.onLeave) repo.updatePerson(person.copy(onLeave = false))
+        updateLeaveOrder(person.id, false)
     }
     fun deletePerson(person: Person) = viewModelScope.launch { repo.deletePerson(person) }
 
@@ -2390,12 +2427,28 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
     // 按输入框索引匹配分配结果（支持相同型号多实例）
     val assignmentsByIndex = remember(result, inputNames, products) { viewModel.assignmentsByInput(result, inputNames, products) }
     val scrollState = rememberScrollState()
-    // 型号输入框焦点引用：选中候选后自动跳到下一个空输入框，方便连续录入
-    val inputFocusRequesters = remember(inputNames.size) { List(inputNames.size) { FocusRequester() } }
-    val tableCoroutineScope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
-    val leavePeople = persons.filter { it.onLeave }
+    val leaveOrder by viewModel.leaveOrder.collectAsState()
+    val context = LocalContext.current
+    // 请假人员按录入先后展示，不再随人员名单顺序自动重排
+    val leavePeople = remember(persons, leaveOrder) {
+        val orderIndex = leaveOrder.withIndex().associate { it.value to it.index }
+        persons.filter { it.onLeave }.sortedBy { orderIndex[it.id] ?: Int.MAX_VALUE }
+    }
+
+    // 请假人名录入：找不到对应人员时给出提示，避免错别字被静默忽略
+    fun applyLeaveInput(text: String, cellIndex: Int) {
+        val name = text.trim()
+        if (name.isEmpty()) return
+        val target = persons.firstOrNull { it.name.trim() == name }
+        if (target == null) {
+            val similar = persons.map { it.name.trim() }
+                .firstOrNull { it.isNotEmpty() && (it.contains(name) || name.contains(it)) }
+            val hint = if (similar != null) "未找到“$name”，是否想输入“$similar”？" else "未找到人员“$name”，请检查姓名"
+            Toast.makeText(context, hint, Toast.LENGTH_SHORT).show()
+        } else if (!target.onLeave) {
+            viewModel.markLeave(target, cellIndex)
+        }
+    }
 
     // 调试状态下不再根据输入框变化自动排工，避免中低端手机频繁重算导致卡顿。
 
@@ -2498,7 +2551,6 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                 },
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .focusRequester(inputFocusRequesters[index])
                                     // 点击已获得焦点的输入框时也要重新打开候选窗（此时不会触发 onFocusChanged）
                                     .pointerInput(index) {
                                         awaitEachGesture {
@@ -2545,16 +2597,13 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                 leaveInput0 = newValue
                                 // 实时生效：清空即取消请假
                                 if (newValue.isBlank() && p != null) {
-                                    viewModel.toggleLeave(p)
+                                    viewModel.unmarkLeave(p)
                                 }
                             },
                             modifier = Modifier.fillMaxSize().padding(2.dp).onFocusChanged { focusState ->
                                 if (!focusState.isFocused) {
                                     // 失焦时自动添加请假人员
-                                    if (leaveInput0.isNotBlank() && p == null) {
-                                        val target = persons.find { it.name.trim() == leaveInput0.trim() }
-                                        if (target != null && !target.onLeave) viewModel.toggleLeave(target)
-                                    }
+                                    if (p == null) applyLeaveInput(leaveInput0, 0)
                                 }
                             },
                             textStyle = androidx.compose.ui.text.TextStyle(fontSize = fontSize, color = Color(0xFF333333), textAlign = androidx.compose.ui.text.style.TextAlign.Center),
@@ -2563,10 +2612,7 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
                             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = {
                                 // 输入新请假人员
-                                if (leaveInput0.isNotBlank() && p == null) {
-                                    val target = persons.find { it.name.trim() == leaveInput0.trim() }
-                                    if (target != null && !target.onLeave) viewModel.toggleLeave(target)
-                                }
+                                if (p == null) applyLeaveInput(leaveInput0, 0)
                                 // 不调用 clearFocus()，避免触发 LaunchedEffect 重置输入值
                             }),
                             decorationBox = { innerTextField ->
@@ -2619,16 +2665,13 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                         leaveInputN = newValue
                                         // 实时生效：清空即取消请假
                                         if (newValue.isBlank() && person != null) {
-                                            viewModel.toggleLeave(person)
+                                            viewModel.unmarkLeave(person)
                                         }
                                     },
                                     modifier = Modifier.fillMaxSize().padding(2.dp).onFocusChanged { focusState ->
                                         if (!focusState.isFocused) {
                                             // 失焦时自动添加请假人员
-                                            if (leaveInputN.isNotBlank() && person == null) {
-                                                val target = persons.find { it.name.trim() == leaveInputN.trim() }
-                                                if (target != null && !target.onLeave) viewModel.toggleLeave(target)
-                                            }
+                                            if (person == null) applyLeaveInput(leaveInputN, rowIndex + 1)
                                         }
                                     },
                                     textStyle = androidx.compose.ui.text.TextStyle(fontSize = fontSize, color = Color(0xFF333333), textAlign = androidx.compose.ui.text.style.TextAlign.Center),
@@ -2637,10 +2680,7 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
                                     keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = {
                                         // 输入新请假人员
-                                        if (leaveInputN.isNotBlank() && person == null) {
-                                            val target = persons.find { it.name.trim() == leaveInputN.trim() }
-                                            if (target != null && !target.onLeave) viewModel.toggleLeave(target)
-                                        }
+                                        if (person == null) applyLeaveInput(leaveInputN, rowIndex + 1)
                                         // 不调用 clearFocus()，避免触发 LaunchedEffect 重置输入值
                                     }),
                                     decorationBox = { innerTextField ->
@@ -2694,9 +2734,9 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                 val query = inputNames.getOrNull(focusedIndex).orEmpty().trim()
                 Column(
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(Alignment.TopCenter)
                         .padding(top = rowHeight * 2)
-                        .fillMaxWidth()
+                        .fillMaxWidth(0.6f)
                         .zIndex(10f)
                         .shadow(6.dp, RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp))
                         .background(Color(0xFFF0F4FF), RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp))
@@ -2724,45 +2764,30 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                     }
                     if (matchedProducts.isNotEmpty()) {
                         LazyColumn(
-                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                            // 候选窗显示 10 行：每行 30dp + 行距 2dp
+                            modifier = Modifier.fillMaxWidth().height(318.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             items(matchedProducts) { productName ->
-                                Text(
-                                    text = productName,
-                                    fontSize = fontSize,
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .height(30.dp)
                                         .background(Color.White, RoundedCornerShape(4.dp))
                                         .clickable {
-                                            val current = focusedIndex
-                                            viewModel.selectProduct(current, productName)
-                                            // 自动跳到下一个空输入框，方便连续录入
-                                            val forward = (current + 1 until inputNames.size).firstOrNull { inputNames[it].isBlank() }
-                                            val backward = (0 until current).firstOrNull { inputNames[it].isBlank() }
-                                            val nextEmpty = forward ?: backward
-                                            if (nextEmpty != null) {
-                                                inputFocusRequesters.getOrNull(nextEmpty)?.requestFocus()
-                                                // 焦点切换回调里有清空逻辑，这里再明确一次，保证候选窗跟随新输入框
-                                                viewModel.setFocusedInput(nextEmpty)
-                                                // 目标输入框不在可视区域时，横向滚动让它露出来（表格与输入行共用同一个滚动状态）
-                                                val cellLeftPx = with(density) { (colWidth * (1 + 2 * nextEmpty)).toPx() }
-                                                val cellRightPx = with(density) { (colWidth * (2 + 2 * nextEmpty)).toPx() }
-                                                val currentScroll = scrollState.value
-                                                val targetScroll = when {
-                                                    cellLeftPx < currentScroll -> cellLeftPx
-                                                    cellRightPx > currentScroll + screenWidthPx -> cellRightPx - screenWidthPx
-                                                    else -> null
-                                                }
-                                                if (targetScroll != null) {
-                                                    tableCoroutineScope.launch { scrollState.animateScrollTo(targetScroll.toInt()) }
-                                                }
-                                            }
+                                            viewModel.selectProduct(focusedIndex, productName)
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                                    color = Color(0xFF1565C0),
-                                    maxLines = 1
-                                )
+                                        .padding(horizontal = 8.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    Text(
+                                        text = productName,
+                                        fontSize = fontSize,
+                                        color = Color(0xFF1565C0),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
