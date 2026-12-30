@@ -2390,6 +2390,11 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
     // 按输入框索引匹配分配结果（支持相同型号多实例）
     val assignmentsByIndex = remember(result, inputNames, products) { viewModel.assignmentsByInput(result, inputNames, products) }
     val scrollState = rememberScrollState()
+    // 型号输入框焦点引用：选中候选后自动跳到下一个空输入框，方便连续录入
+    val inputFocusRequesters = remember(inputNames.size) { List(inputNames.size) { FocusRequester() } }
+    val tableCoroutineScope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
     val leavePeople = persons.filter { it.onLeave }
 
     // 调试状态下不再根据输入框变化自动排工，避免中低端手机频繁重算导致卡顿。
@@ -2493,6 +2498,7 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                 },
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .focusRequester(inputFocusRequesters[index])
                                     // 点击已获得焦点的输入框时也要重新打开候选窗（此时不会触发 onFocusChanged）
                                     .pointerInput(index) {
                                         awaitEachGesture {
@@ -2502,7 +2508,8 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                     }
                                     .onFocusChanged { focusState ->
                                         if (focusState.isFocused) viewModel.setFocusedInput(index)
-                                        else if (focusedIndex == index) viewModel.clearFocus()
+                                        // 用当前值判断，避免切到下一个输入框时旧输入框的失焦回调把新焦点清掉
+                                        else if (viewModel.focusedInputIndex.value == index) viewModel.clearFocus()
                                     },
                                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.Black, textAlign = androidx.compose.ui.text.style.TextAlign.Center),
                                 singleLine = false,
@@ -2519,49 +2526,6 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                     }
                                 }
                             )
-                        }
-                    }
-                }
-                // 自动完成候选窗：只要输入框保持焦点就常驻显示，
-                // 编辑过程中即使暂时没有匹配也不会突然消失（以前会直接隐藏，像“窗口丢了”）
-                if (focusedIndex >= 0 && focusedIndex < inputNames.size) {
-                    val query = inputNames.getOrNull(focusedIndex).orEmpty().trim()
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFFF0F4FF))
-                            .padding(horizontal = 4.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = when {
-                                query.isEmpty() -> "最近使用的型号（点击填入）"
-                                matchedProducts.isEmpty() -> "无匹配型号，可直接输入完整名称"
-                                else -> "匹配型号 ${matchedProducts.size} 个"
-                            },
-                            fontSize = 11.sp,
-                            color = if (query.isNotEmpty() && matchedProducts.isEmpty()) Color(0xFFC62828) else Color(0xFF666666)
-                        )
-                        if (matchedProducts.isNotEmpty()) {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxWidth().height(120.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                items(matchedProducts) { productName ->
-                                    Text(
-                                        text = productName,
-                                        fontSize = fontSize,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(Color.White, RoundedCornerShape(4.dp))
-                                            .clickable {
-                                                viewModel.selectProduct(focusedIndex, productName)
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                                        color = Color(0xFF1565C0),
-                                        maxLines = 1
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -2720,6 +2684,85 @@ fun DispatchTab(viewModel: MainViewModel, isLandscape: Boolean = false) {
                                         Text(person, fontSize = fontSize, color = Color(0xFF757575), fontStyle = FontStyle.Italic)
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            // 悬浮候选窗：覆盖在表格上方，不再把表格整体往下挤
+            if (focusedIndex >= 0 && focusedIndex < inputNames.size) {
+                val query = inputNames.getOrNull(focusedIndex).orEmpty().trim()
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(top = rowHeight * 2)
+                        .fillMaxWidth()
+                        .zIndex(10f)
+                        .shadow(6.dp, RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp))
+                        .background(Color(0xFFF0F4FF), RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp))
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = when {
+                                query.isEmpty() -> "最近使用的型号（点击填入）"
+                                matchedProducts.isEmpty() -> "无匹配型号，可直接输入完整名称"
+                                else -> "匹配型号 ${matchedProducts.size} 个"
+                            },
+                            fontSize = 11.sp,
+                            color = if (query.isNotEmpty() && matchedProducts.isEmpty()) Color(0xFFC62828) else Color(0xFF666666),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "收起",
+                            fontSize = 11.sp,
+                            color = Color(0xFF1565C0),
+                            modifier = Modifier
+                                .clickable { viewModel.clearFocus() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (matchedProducts.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().height(120.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            items(matchedProducts) { productName ->
+                                Text(
+                                    text = productName,
+                                    fontSize = fontSize,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color.White, RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            val current = focusedIndex
+                                            viewModel.selectProduct(current, productName)
+                                            // 自动跳到下一个空输入框，方便连续录入
+                                            val forward = (current + 1 until inputNames.size).firstOrNull { inputNames[it].isBlank() }
+                                            val backward = (0 until current).firstOrNull { inputNames[it].isBlank() }
+                                            val nextEmpty = forward ?: backward
+                                            if (nextEmpty != null) {
+                                                inputFocusRequesters.getOrNull(nextEmpty)?.requestFocus()
+                                                // 焦点切换回调里有清空逻辑，这里再明确一次，保证候选窗跟随新输入框
+                                                viewModel.setFocusedInput(nextEmpty)
+                                                // 目标输入框不在可视区域时，横向滚动让它露出来（表格与输入行共用同一个滚动状态）
+                                                val cellLeftPx = with(density) { (colWidth * (1 + 2 * nextEmpty)).toPx() }
+                                                val cellRightPx = with(density) { (colWidth * (2 + 2 * nextEmpty)).toPx() }
+                                                val currentScroll = scrollState.value
+                                                val targetScroll = when {
+                                                    cellLeftPx < currentScroll -> cellLeftPx
+                                                    cellRightPx > currentScroll + screenWidthPx -> cellRightPx - screenWidthPx
+                                                    else -> null
+                                                }
+                                                if (targetScroll != null) {
+                                                    tableCoroutineScope.launch { scrollState.animateScrollTo(targetScroll.toInt()) }
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    color = Color(0xFF1565C0),
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
